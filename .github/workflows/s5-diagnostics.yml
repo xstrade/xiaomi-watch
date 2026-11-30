@@ -1,0 +1,48 @@
+name: S5 Reference Startup Diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/s5-diagnostics.yml'
+      - 'apps/stock-watch/scripts/prepare-diagnostic.cjs'
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [reference]
+    defaults:
+      run:
+        working-directory: apps/stock-watch
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - name: Install S5 reference compiler
+        run: npm install --no-save @aiot-toolkit/jsc@1.0.3 --no-audit --no-fund
+      - name: Prepare diagnostic variant
+        run: node scripts/prepare-diagnostic.cjs "${{ matrix.variant }}"
+      - name: Sign disposable diagnostic RPK
+        shell: bash
+        run: |
+          mkdir -p sign
+          openssl req -x509 -nodes -newkey rsa:2048 -keyout sign/private.pem -out sign/certificate.pem -days 3650 -subj "/CN=watch-s5-diagnostic" >/dev/null 2>&1
+      - name: Compile RPK
+        run: npm run release
+      - name: Verify RPK
+        run: |
+          find dist -type f -name '*.rpk' -size +0c | grep -q .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s5-diagnostic-${{ matrix.variant }}
+          path: apps/stock-watch/dist/*.rpk
+          if-no-files-found: error

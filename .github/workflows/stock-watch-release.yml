@@ -1,0 +1,157 @@
+name: Stock Watch S5 CI and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Run checks, run real-account smoke tests, or publish a release.
+        type: choice
+        required: true
+        default: test
+        options:
+          - test
+          - real-test
+          - release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stock-watch-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify source and application tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        working-directory: apps/stock-watch
+        run: npm install --no-audit --no-fund
+      - name: Run application tests
+        working-directory: apps/stock-watch
+        run: npm test
+      - name: Verify smoke-test script syntax
+        working-directory: apps/stock-watch
+        run: |
+          node --check scripts/real-api-readonly.cjs
+          node --check scripts/live-app-e2e.cjs
+
+  native-navigation:
+    name: Require Vela navigation on this source SHA
+    if: ${{ inputs.action == 'release' && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/vela-linux.yml
+    with:
+      mode: navigation
+
+  real-business-smoke:
+    name: Read-only production account smoke test
+    if: ${{ (inputs.action == 'real-test' || inputs.action == 'release') && github.ref == 'refs/heads/main' }}
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: STOCK_E2E_ACCOUNT
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/stock-watch
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test production API and full application flow
+        env:
+          STOCK_E2E_ACCOUNT: ${{ secrets.STOCK_E2E_ACCOUNT }}
+          STOCK_E2E_PASSWORD: ${{ secrets.STOCK_E2E_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/real-api-readonly.cjs
+          node scripts/market-readonly.cjs
+          node scripts/live-app-e2e.cjs
+
+  publish:
+    name: Build with stable signature and publish RPK
+    if: ${{ inputs.action == 'release' && github.ref == 'refs/heads/main' && needs.verify.result == 'success' && needs.native-navigation.result == 'success' && needs.real-business-smoke.result == 'success' }}
+    needs: [verify, native-navigation, real-business-smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: STOCK_E2E_ACCOUNT
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: apps/stock-watch
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Validate stable signing pair and build signed RPK
+        shell: bash
+        env:
+          SIGN_PRIVATE_PEM: ${{ secrets.VELA_SIGN_PRIVATE_PEM }}
+          SIGN_CERTIFICATE_PEM: ${{ secrets.VELA_SIGN_CERTIFICATE_PEM }}
+        run: |
+          set -euo pipefail
+          trap 'rm -rf sign' EXIT
+          umask 077
+          test -n "$SIGN_PRIVATE_PEM" || { echo 'Missing VELA_SIGN_PRIVATE_PEM environment secret'; exit 1; }
+          test -n "$SIGN_CERTIFICATE_PEM" || { echo 'Missing VELA_SIGN_CERTIFICATE_PEM environment secret'; exit 1; }
+          mkdir -m 700 sign
+          printf '%s\n' "$SIGN_PRIVATE_PEM" > sign/private.pem
+          printf '%s\n' "$SIGN_CERTIFICATE_PEM" > sign/certificate.pem
+          openssl pkey -in sign/private.pem -noout
+          openssl x509 -in sign/certificate.pem -noout -checkend 0
+          key_public="$(openssl pkey -in sign/private.pem -pubout -outform DER | sha256sum | cut -d' ' -f1)"
+          cert_public="$(openssl x509 -in sign/certificate.pem -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1)"
+          test "$key_public" = "$cert_public" || { echo 'Signing key and certificate do not match'; exit 1; }
+          if grep -R -q -E 'CI_DUMMY_NOT_A_JWT|ci-route-success|ci-session-marker|CI_SENSITIVE_|ci_native_portfolio_cache|ciHistoryRows|CI_NATIVE_DETAIL' src; then
+            echo '::error::Emulator fixture found in release source'; exit 1
+          fi
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          MANIFEST_VERSION="$(node -p "require('./src/manifest.json').versionName")"
+          test "$PACKAGE_VERSION" = "$MANIFEST_VERSION" || { echo 'Package and app manifest versions do not match'; exit 1; }
+          npm run release
+          test "$(find dist -maxdepth 1 -name '*.rpk' -size +0c | wc -l)" -eq 1
+      - name: Upload signed package evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-watch-s5-signed-rpk
+          path: apps/stock-watch/dist/*.rpk
+          if-no-files-found: error
+          retention-days: 3
+      - name: Publish versioned GitHub Release
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./apps/stock-watch/package.json').version")"
+          TAG="stock-watch-v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; bump the app version before publishing again."
+            exit 1
+          fi
+          gh release create "$TAG" apps/stock-watch/dist/*.rpk \
+            --target "$GITHUB_SHA" \
+            --title "Stock Watch S5 v${VERSION}" \
+            --notes-file docs/stock-watch-release-notes.md

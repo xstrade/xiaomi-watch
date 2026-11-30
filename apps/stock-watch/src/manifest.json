@@ -1,0 +1,60 @@
+{
+  "package": "com.xstrade.s4stocks",
+  "name": "自选行情",
+  "versionName": "0.2.9",
+  "versionCode": 20,
+  "minAPILevel": 1,
+  "minPlatformVersion": 1000,
+  "deviceTypeList": [
+    "watch"
+  ],
+  "icon": "/common/logo.png",
+  "features": [
+    {
+      "name": "system.fetch"
+    },
+    {
+      "name": "system.storage"
+    },
+    {
+      "name": "system.router"
+    },
+    {
+      "name": "system.file"
+    },
+    {
+      "name": "system.device"
+    },
+    {
+      "name": "system.vibrator"
+    },
+    {
+      "name": "system.network"
+    }
+  ],
+  "router": {
+    "entry": "pages/index",
+    "pages": {
+      "pages/index": {
+        "component": "index"
+      },
+      "pages/login": {
+        "component": "login"
+      },
+      "pages/settings": {
+        "component": "settings"
+      },
+      "pages/detail": {
+        "component": "detail"
+      }
+    }
+  },
+  "display": {
+    "orientation": "portrait",
+    "backgroundColor": "#0E1116"
+  },
+  "config": {
+    "designWidth": 480,
+    "logLevel": "log"
+  }
+}

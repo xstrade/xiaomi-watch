@@ -1,0 +1,17 @@
+{
+  "name": "stock-watch-s5",
+  "version": "0.2.9",
+  "private": true,
+  "scripts": {
+    "build": "aiot build",
+    "test": "node --test tests/*.test.cjs",
+    "release": "aiot release",
+    "prebuild": "node scripts/prepare-keyboard.cjs",
+    "prerelease": "node scripts/prepare-keyboard.cjs",
+    "test:real-api": "node scripts/real-api-readonly.cjs"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/jsc": "^1.0.3",
+    "aiot-toolkit": "^2.0.5"
+  }
+}

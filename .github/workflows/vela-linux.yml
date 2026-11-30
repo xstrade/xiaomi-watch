@@ -1,0 +1,191 @@
+name: Vela S5 Ubuntu Emulator
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/vela-linux.yml'
+      - '.github/workflows/stock-watch-release.yml'
+      - 'scripts/vela-ci/**'
+      - 'docs/vela-linux-ci.md'
+      - 'apps/stock-watch/src/**'
+      - 'apps/stock-watch/tests/**'
+      - 'apps/stock-watch/scripts/**'
+      - 'apps/stock-watch/package.json'
+      - 'apps/stock-watch/README.md'
+  workflow_call:
+    inputs:
+      mode:
+        description: Navigation must run for callers that require native verification.
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Linux readiness only or full Vela 5 simulator UI smoke"
+        type: choice
+        required: true
+        default: preflight
+        options:
+          - preflight
+          - smoke
+          - preview
+          - session
+          - controls
+          - navigation
+permissions:
+  contents: read
+concurrency:
+  group: vela-linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  preflight:
+    name: Ubuntu /dev/kvm readiness (not a UI test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kvm_ready: ${{ steps.probe.outputs.kvm_ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Make KVM accessible if the runner supports it
+        shell: bash
+        run: |
+          if [[ -e /dev/kvm ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+      - name: Verify harness syntax
+        run: |
+          node --check scripts/vela-ci/linux-preflight.cjs
+          node --check scripts/vela-ci/smoke.mjs
+          node --check scripts/vela-ci/visual-check.mjs
+          node --check scripts/vela-ci/prepare-session-probe.cjs
+          node --check scripts/vela-ci/prepare-navigation-probe.cjs
+          node --check scripts/vela-ci/grid-check.cjs
+          node --check scripts/vela-ci/prepare-detail-probe.cjs
+          node --check scripts/vela-ci/chart-check.cjs
+      - name: Inspect standard Ubuntu runner
+        id: probe
+        run: node scripts/vela-ci/linux-preflight.cjs
+      - name: Upload capability report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-linux-preflight
+          path: reports/vela-linux/preflight.json
+          if-no-files-found: warn
+          retention-days: 3
+
+  smoke:
+    name: Real Vela emulator screenshots (experimental)
+    needs: preflight
+    if: ${{ needs.preflight.outputs.kvm_ready == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'preflight') || (github.event_name == 'workflow_call' && inputs.mode != 'preflight')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      VELA_PROJECT: apps/stock-watch
+      VELA_REPORT_DIR: reports/vela-linux
+      VELA_SDK_HOME: /tmp/vela-sdk
+      QT_QPA_PLATFORM: xcb
+      VELA_SCREENSHOT_MODE: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[run-vela-controls]') && 'controls' || github.event_name == 'push' && 'navigation' || (github.event_name == 'workflow_call' && inputs.mode == 'navigation') && 'navigation' || inputs.mode == 'navigation' && 'navigation' || inputs.mode == 'session' && 'session' || inputs.mode == 'controls' && 'controls' || inputs.mode == 'smoke' && 'interactive' || inputs.mode == 'preview' && 'keyboard' || 'home' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install Linux Vela emulator prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq adb qemu-system-arm qemu-utils xvfb xdotool x11-utils
+          mkdir -p reports/vela-linux
+          if [[ -e /dev/kvm ]]; then
+            sudo chmod 666 /dev/kvm
+            ls -l /dev/kvm
+          fi
+      - name: Install SDK controller (test-only dependencies)
+        run: npm install --prefix scripts/vela-ci --no-audit --no-fund
+      - name: Test screenshot assertions
+        run: npm test --prefix scripts/vela-ci
+      - name: Install app, run tests, and prepare disposable UI probe
+        run: |
+          npm install --prefix apps/stock-watch --no-audit --no-fund
+          npm test --prefix apps/stock-watch
+          if [[ "$VELA_SCREENSHOT_MODE" == "keyboard" ]]; then
+            node scripts/vela-ci/prepare-preview.cjs
+          elif [[ "$VELA_SCREENSHOT_MODE" == "session" || "$VELA_SCREENSHOT_MODE" == "controls" ]]; then
+            node scripts/vela-ci/prepare-session-probe.cjs
+          elif [[ "$VELA_SCREENSHOT_MODE" == "navigation" ]]; then
+            node scripts/vela-ci/prepare-navigation-probe.cjs
+            node scripts/vela-ci/prepare-detail-probe.cjs
+          fi
+      - name: Build release-mode disposable RPK for native navigation probe
+        if: ${{ env.VELA_SCREENSHOT_MODE == 'navigation' }}
+        run: |
+          mkdir -p apps/stock-watch/sign
+          openssl req -x509 -nodes -newkey rsa:2048 \
+            -keyout apps/stock-watch/sign/private.pem \
+            -out apps/stock-watch/sign/certificate.pem \
+            -days 1 -subj "/CN=com.xstrade.watch.sessionprobe" >/dev/null 2>&1
+          npm run release --prefix apps/stock-watch
+          test "$(find apps/stock-watch/dist -maxdepth 1 -name '*.rpk' | wc -l)" -eq 1
+      - name: Build Vela debug RPK for non-navigation smoke modes
+        if: ${{ env.VELA_SCREENSHOT_MODE != 'navigation' }}
+        run: |
+          npm run build --prefix apps/stock-watch
+          test "$(find apps/stock-watch/dist -maxdepth 1 -name '*.rpk' | wc -l)" -eq 1
+      - name: Start Vela 5 and verify app UI
+        env:
+          VELA_DETAIL_PROBE: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 25m xvfb-run -a -s "-screen 0 1024x768x24" node scripts/vela-ci/smoke.mjs 2>&1 | tee reports/vela-linux/emulator.log
+      - name: Verify fourteen round-screen cells and group heading
+        if: ${{ env.VELA_SCREENSHOT_MODE == 'navigation' }}
+        run: |
+          grep -F 'CI_NATIVE_PORTFOLIO_CACHE_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_GRID_GROUPS_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_SETTINGS_SYNC_HOME_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_HISTORY_FETCH_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_INTRADAY_FETCH_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_MARKET_FALLBACK_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_MODE_STORAGE_READBACK_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_INITIAL_HISTORY_RESTORED' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_PROGRAMMATIC_SWIPE_DISPATCHED' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_REENTRY_INTRADAY_RESTORED' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_REENTRY_PUSH' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_HISTORY_SCREEN_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_INTRADAY_SCREEN_OK' reports/vela-linux/emulator.log
+          grep -F 'CI_NATIVE_DETAIL_INTRADAY_REENTRY_OK' reports/vela-linux/emulator.log
+          test -s reports/vela-linux/03-detail-chart.png
+          test -s reports/vela-linux/04-detail-intraday.png
+          test -s reports/vela-linux/05-detail-intraday-reentry.png
+          node scripts/vela-ci/grid-check.cjs reports/vela-linux/02-settings-sync-return.png
+      - name: Upload screenshots, JSON evidence and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-linux-smoke
+          path: reports/vela-linux/
+          if-no-files-found: warn
+          retention-days: 3
+
+  unsupported:
+    name: UI not tested - KVM not available
+    needs: preflight
+    if: ${{ needs.preflight.outputs.kvm_ready != 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'preflight') || (github.event_name == 'workflow_call' && inputs.mode != 'preflight')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: |
+          echo "::error::/dev/kvm is unavailable. Vela UI test did not run; do not report simulator success."
+          exit 1

@@ -1,0 +1,13 @@
+{
+  "name": "vela-linux-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional Ubuntu Vela emulator harness; isolated from the production app dependencies",
+  "dependencies": {
+    "@aiot-toolkit/emulator": "2.0.5",
+    "pngjs": "7.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

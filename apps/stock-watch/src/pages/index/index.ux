@@ -1,0 +1,670 @@
+<template>
+  <div class="page">
+    <!-- Touch events bubble from text as well as empty space; no duplicate swipe handlers. -->
+    <div id="home-body" class="content-area" ontouchstart="onTouchStart" ontouchmove="onTouchMove" ontouchend="onTouchEnd">
+      <div class="list-area" if="{{sessionReady && loggedIn && hasStocks}}">
+      <div class="stock-card" onclick="openStock($item.id)" for="{{layoutCells}}" tid="id" style="left: {{$item.left}}px; top: {{$item.top}}px; width: {{$item.width}}px; height: {{$item.height}}px;">
+        <text class="stock-name" style="width: {{$item.width}}px; height: {{$item.nameHeight}}px; font-size: {{$item.nameSize}}px;">{{$item.name}}</text>
+        <text class="stock-change" style="width: {{$item.width}}px; height: {{$item.valueHeight}}px; font-size: {{$item.valueSize}}px; color: {{$item.color}};"><span style="font-size: {{$item.unitSize}}px; font-weight: normal; color: {{$item.color}};">{{$item.changeSign}}</span><span style="font-size: {{$item.valueSize}}px; font-weight: {{$item.valueWeight}}; color: {{$item.color}};">{{$item.changeNumber}}</span><span style="font-size: {{$item.unitSize}}px; font-weight: normal; color: {{$item.color}};">{{$item.changeUnit}}</span></text>
+      </div>
+      </div>
+      <div class="empty-area" if="{{!sessionReady}}"><text class="empty-title">…</text></div>
+      <div class="empty-area" if="{{sessionReady && !loggedIn}}">
+        <div class="empty-action" onclick="openLogin"><text class="empty-action-text">登录账户</text></div>
+      </div>
+      <div class="empty-area" if="{{sessionReady && loggedIn && !hasStocks}}">
+        <text class="empty-title">{{loading ? '…' : emptyTitle}}</text>
+      </div>
+    </div>
+    <div class="top-bar" ontouchstart="onTouchStart" ontouchmove="onTouchMove" ontouchend="onTouchEnd">
+      <div class="settings-hit" onclick="openSettings"><text class="settings-text">设置</text></div>
+      <text class="group-title" show="{{sessionReady && loggedIn}}">{{groupName}}</text>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import storage from '@system.storage'
+import fetch from '@system.fetch'
+import { createMarketFetch } from '../../services/quote-fetch'
+import { readStoredValue } from '../../services/session'
+import { POSITIONS_URL, POSITIONS_LAST_URL, sanitizePortfolio, parsePortfolioCache, parseResponse, parsePositions } from '../../services/account'
+import { buildQuoteUrl, normalizeQuotes, splitQuotes } from '../../services/quotes'
+
+
+const marketFetch = createMarketFetch(fetch)
+
+// Logical coordinates are scaled by Vela's 480px designWidth. Every tile's
+// four corners remain inside an inset circle; the centre is filled first.
+const PAGE_CAPACITY = 14
+const ROUND_SAFE_RADIUS = 234 // 6px inset, half the previous 12px.
+function roundCells (stocks, page) {
+  const source = Array.isArray(stocks) ? stocks : []
+  const last = Math.max(0, Math.ceil(source.length / PAGE_CAPACITY) - 1)
+  const pageIndex = Math.max(0, Math.min(last, Number(page) || 0))
+  const items = source.slice(pageIndex * PAGE_CAPACITY, (pageIndex + 1) * PAGE_CAPACITY)
+  const n = items.length
+  if (!n) return []
+  const columns = n === 1 ? 1 : n <= 8 ? 2 : 4
+  // Halve the preferred horizontal margins: 144/78/44 -> 72/39/22px.
+  const width = columns === 1 ? 336 : columns === 2 ? 193 : 103
+  const height = columns === 1 ? 82 : 66
+  const gap = columns === 4 ? 8 : 16
+  const totalWidth = columns * width + (columns - 1) * gap
+  const left = (480 - totalWidth) / 2
+  const groups = Array.from({ length: columns }, function () { return [] })
+  for (let i = 0; i < n; i++) {
+    let column = 0
+    if (columns === 2) column = i % 2
+    if (columns === 4) column = i < 8 ? 1 + i % 2 : (i - 8) % 2 === 0 ? 0 : 3
+    groups[column].push({ item: items[i], order: i })
+  }
+  const result = []
+  groups.forEach(function (entries, column) {
+    const preferredX = left + column * (width + gap)
+    // Four-row centre columns use the space formerly left below the grid.
+    // Keep the first row below the header; bottom margin is now 49px, not 98px.
+    const spacing = entries.length === 4 ? (335 - 4 * height) / 3 : 12
+    const extent = entries.length * height + Math.max(0, entries.length - 1) * spacing
+    const top = entries.length === 4 ? 96 : 240 - extent / 2
+    entries.forEach(function (entry, row) {
+      const y = Math.round(top + row * (height + spacing))
+      // Widen into the arc, not across it: the outer cells taper by row.
+      const farY = Math.max(Math.abs(y - 240), Math.abs(y + height - 240))
+      const halfChord = Math.sqrt(ROUND_SAFE_RADIUS * ROUND_SAFE_RADIUS - farY * farY)
+      const arcLeft = Math.ceil(240 - halfChord)
+      const x = Math.max(preferredX, arcLeft)
+      const right = Math.min(preferredX + width, 480 - arcLeft)
+      const cellWidth = right - x
+      if (!Number.isFinite(cellWidth) || cellWidth < 80 || y < 96) {
+        throw new Error('Round layout exceeds safe area')
+      }
+      const nameSize = n === 1 ? 29 : columns === 2 ? 24 : 20
+      const valueSize = n === 1 ? 32 : columns === 2 ? 27 : 23
+      const changeText = String(entry.item.changeText || '--')
+      const hasUnit = /%$/.test(changeText)
+      const hasSign = hasUnit && /^[+-]/.test(changeText)
+      result.push(Object.assign({}, entry.item, {
+        order: entry.order, column: column, left: x, top: y,
+        width: cellWidth, height: height, nameSize: nameSize, valueSize: valueSize,
+        nameHeight: nameSize + 6, valueHeight: valueSize + 6,
+        changeSign: hasSign ? changeText.charAt(0) : '',
+        changeNumber: hasUnit ? changeText.slice(hasSign ? 1 : 0, -1) : changeText,
+        changeUnit: hasUnit ? '%' : '', unitSize: columns === 4 ? 16 : valueSize,
+        valueWeight: columns === 4 ? 'normal' : 'bold'
+      }))
+    })
+  })
+  return result.sort(function (a, b) { return a.order - b.order })
+}
+
+// JWT claims are used only to namespace preferences, NEVER to authenticate.
+// The backend still validates every token. Recognised account IDs survive token
+// rotation; opaque tokens fall back to an isolated saved-session namespace.
+function groupIdentity (token) {
+  try {
+    const part = token.split('.')[1]
+    if (!part || part.length > 8192) return 'session:' + token
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    let bits = 0
+    let value = 0
+    let decoded = ''
+    const normalized = part.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '')
+    for (let i = 0; i < normalized.length; i++) {
+      const digit = alphabet.indexOf(normalized.charAt(i))
+      if (digit < 0) return 'session:' + token
+      value = (value << 6) | digit
+      bits += 6
+      if (bits >= 8) { bits -= 8; decoded += String.fromCharCode((value >>> bits) & 255) }
+    }
+    const claims = JSON.parse(decoded)
+    const id = claims.account_id !== undefined ? claims.account_id
+      : claims.accountId !== undefined ? claims.accountId
+        : claims.sub !== undefined ? claims.sub : claims.id
+    if ((typeof id === 'string' && id.length > 0 && id.length <= 128) || (typeof id === 'number' && Number.isFinite(id))) {
+      return 'account:' + String(claims.iss || '') + ':' + String(id)
+    }
+  } catch (error) {}
+  return 'session:' + token
+}
+function preferenceKey (token) {
+  token = groupIdentity(token)
+  let a = 2166136261
+  let b = 5381
+  for (let i = 0; i < token.length; i++) {
+    a = Math.imul(a ^ token.charCodeAt(i), 16777619) >>> 0
+    b = (Math.imul(b, 33) ^ token.charCodeAt(i)) >>> 0
+  }
+  return 'stock_watch_group_' + a.toString(16) + '_' + b.toString(16)
+}
+const preferenceWriters = Object.create(null)
+function rememberGroup (key, id) {
+  if (!key || id === null || id === undefined) return
+  const state = preferenceWriters[key] || (preferenceWriters[key] = { busy: false, pending: null, saved: null })
+  state.pending = String(id)
+  function drain () {
+    if (state.busy || state.pending === null) return
+    const value = state.pending
+    state.pending = null
+    if (value === state.saved) return
+    state.busy = true
+    let finished = false
+    const done = function () {
+      if (finished) return
+      finished = true
+      state.busy = false
+      drain()
+    }
+    // Serial writes coalesce rapid A -> B -> C into A -> C, never C -> A.
+    try { storage.set({ key: key, value: value, success: function () { state.saved = value; done() }, fail: done }) }
+    catch (error) { done() }
+  }
+  drain()
+}
+function touchPoint (event, ended) {
+  const value = event && (event.detail || event)
+  if (!value) return null
+  const points = ended ? value.changedTouches : value.touches
+  if (!points || points.length !== 1) return null
+  const p = points[0]
+  const x = Number(p.clientX)
+  const y = Number(p.clientY)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  return { x: x, y: y, id: p.identifier === undefined ? 0 : p.identifier }
+}
+
+function netError (code) {
+  const safe = Number(code)
+  return Number.isInteger(safe) && safe >= 0 ? '网络错误 ' + safe : '网络连接失败'
+}
+
+export default {
+  private: {
+    loggedIn: false,
+    sessionReady: false,
+    pageVisible: false,
+    sessionCheckId: 0,
+    token: '',
+    loadedOnce: false,
+    loading: false,
+    hasStocks: false,
+    requestNumber: 0,
+    symbols: [],
+    stocks: [],
+    quoteCache: {},
+    groups: [],
+    groupId: null,
+    groupName: '默认组',
+    portfolio: null,
+    portfolioStamp: '',
+    portfolioCacheLoaded: false,
+    stockPage: 0,
+    groupMemoryKey: '',
+    groupMemoryLoaded: false,
+    groupMemoryReadable: false,
+    refreshOnResume: false,
+    gesture: null,
+    suppressClickUntil: 0,
+    summaryLabel: '你的随身行情',
+    statusLabel: '未连接',
+    emptyTitle: '还没有自选',
+    emptyNote: '登录后自动读取股票分组'
+  },
+  computed: {
+    layoutCells () { return roundCells(this.stocks, this.stockPage) }
+  },
+  onInit () { this.sessionReady = false },
+  onShow () {
+    if (!this.pageVisible) this.refreshOnResume = true
+    this.pageVisible = true
+    this.sessionReady = false
+    this.restoreSession()
+  },
+  onHide () {
+    this.gesture = null
+    this.pageVisible = false
+    this.sessionCheckId++
+    // Responses belonging to a hidden page must not repopulate a stale screen.
+    this.requestNumber++
+    if (this.loading) {
+      this.loading = false
+      this.loadedOnce = false
+    }
+  },
+  onDestroy () {
+    this.gesture = null
+    this.pageVisible = false
+    this.sessionCheckId++
+    this.requestNumber++
+  },
+  openLogin () { router.push({ uri: '/pages/login' }) },
+  openStock (id) {
+    if (!this.loggedIn || !this.sessionReady || !this.pageVisible || Date.now() < this.suppressClickUntil) return
+    const symbol = this.symbols.find(function (item) { return item.market + '.' + item.code === String(id) })
+    if (!symbol) return
+    router.push({ uri: '/pages/detail', params: { market: String(symbol.market), code: symbol.code, name: symbol.name } })
+  },
+  openSettings () {
+    if (Date.now() < this.suppressClickUntil) return
+    router.push({ uri: '/pages/settings' })
+  },
+  onTouchStart (event) {
+    const point = touchPoint(event, false)
+    this.gesture = point ? { x: point.x, y: point.y, id: point.id, axis: '', started: Date.now() } : null
+  },
+  onTouchMove (event) {
+    const point = touchPoint(event, false)
+    const gesture = this.gesture
+    if (!point || !gesture || point.id !== gesture.id) { this.gesture = null; return }
+    const dx = Math.abs(point.x - gesture.x)
+    const dy = Math.abs(point.y - gesture.y)
+    if (!gesture.axis && Math.max(dx, dy) >= 24) {
+      if (dx >= 1.4 * dy) gesture.axis = 'x'
+      else if (dy >= 1.4 * dx) gesture.axis = 'y'
+    }
+  },
+  onTouchEnd (event) {
+    const point = touchPoint(event, true)
+    const gesture = this.gesture
+    this.gesture = null
+    if (!point || !gesture || point.id !== gesture.id || Date.now() - gesture.started > 1500) return
+    const dx = point.x - gesture.x
+    const dy = point.y - gesture.y
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 48) return
+    this.suppressClickUntil = Date.now() + 400
+    if (Math.abs(dx) >= 1.4 * Math.abs(dy) && gesture.axis !== 'y') {
+      if (dx < 0) this.nextGroup()
+      else this.previousGroup()
+    } else if (Math.abs(dy) >= 1.4 * Math.abs(dx) && gesture.axis !== 'x') {
+      this.changeStockPage(dy < 0 ? 1 : -1)
+    }
+  },
+  changeStockPage (direction) {
+    if (!this.loggedIn || !this.pageVisible) return
+    const last = Math.max(0, Math.ceil(this.stocks.length / PAGE_CAPACITY) - 1)
+    this.stockPage = Math.max(0, Math.min(last, this.stockPage + direction))
+  },
+
+  clearSession () {
+    // Invalidate all inflight callbacks before hiding private position data.
+    this.requestNumber++
+    this.token = ''
+    this.loggedIn = false
+    this.loadedOnce = false
+    this.loading = false
+    this.hasStocks = false
+    this.symbols = []
+    this.stocks = []
+    this.quoteCache = {}
+    this.groups = []
+    this.groupId = null
+    this.groupName = '默认组'
+    this.portfolio = null
+    this.portfolioStamp = ''
+    this.portfolioCacheLoaded = false
+    this.stockPage = 0
+    this.groupMemoryKey = ''
+    this.groupMemoryLoaded = false
+    this.groupMemoryReadable = false
+    this.gesture = null
+    this.summaryLabel = '你的随身行情'
+    this.statusLabel = '未连接'
+    this.emptyTitle = '还没有自选'
+    this.emptyNote = '登录后自动读取股票分组'
+  },
+
+  restoreSession () {
+    const self = this
+    const checkId = ++this.sessionCheckId
+    storage.get({
+      key: 'session_token',
+      success: function (result) {
+        if (!self.pageVisible || checkId !== self.sessionCheckId) return
+        const token = readStoredValue(result)
+        if (!token) {
+          self.clearSession()
+          self.sessionReady = true
+          return
+        }
+        if (token !== self.token) {
+          self.requestNumber++
+          self.loading = false
+          self.loadedOnce = false
+          self.symbols = []
+          self.stocks = []
+          self.quoteCache = {}
+          self.groups = []
+          self.groupId = null
+          self.portfolio = null
+          self.portfolioStamp = ''
+          self.portfolioCacheLoaded = false
+          self.stockPage = 0
+          self.groupMemoryLoaded = false
+          self.groupMemoryReadable = false
+          self.groupMemoryKey = preferenceKey(token)
+          self.hasStocks = false
+        }
+        self.token = token
+        self.loggedIn = true
+        self.restoreGroup(checkId)
+      },
+      fail: function () {
+        if (!self.pageVisible || checkId !== self.sessionCheckId) return
+        self.sessionReady = true
+        if (!self.token) self.statusLabel = '读取账户状态失败'
+      }
+    })
+  },
+
+  restoreGroup (checkId) {
+    const self = this
+    const token = this.token
+    const valid = function () {
+      return self.pageVisible && self.sessionCheckId === checkId && self.token === token
+    }
+    const finish = function () {
+      if (!valid()) return
+      self.groupMemoryLoaded = true
+      self.sessionReady = true
+      self.restorePortfolio(checkId, function () { self.checkSyncNotice() })
+    }
+    if (this.groupMemoryLoaded) { finish(); return }
+    const key = this.groupMemoryKey || preferenceKey(token)
+    this.groupMemoryKey = key
+    try {
+      storage.get({
+        key: key,
+        success: function (result) {
+          if (!valid()) return
+          const id = readStoredValue(result)
+          self.groupId = id && id.length <= 128 ? id : null
+          self.groupMemoryReadable = true
+          finish()
+        },
+        fail: function () { if (valid()) { self.groupMemoryReadable = false; finish() } }
+      })
+    } catch (error) { if (valid()) finish() }
+  },
+
+  checkSyncNotice () {
+    const self = this
+    const checkId = this.sessionCheckId
+    const finish = function (forced) {
+      if (!self.token || !self.loggedIn || !self.pageVisible || checkId !== self.sessionCheckId) return
+      const refresh = self.refreshOnResume
+      self.refreshOnResume = false
+      if (self.loading) return
+      if (forced || refresh || !self.loadedOnce) self.checkPortfolio(forced)
+    }
+    storage.get({
+      key: 'stock_watch_sync_required',
+      success: function (result) {
+        if (readStoredValue(result) === '1') {
+          storage.delete({ key: 'stock_watch_sync_required' })
+          finish(true)
+        } else finish(false)
+      },
+      fail: function () { finish(false) }
+    })
+  },
+
+  restorePortfolio (checkId, done) {
+    const self = this
+    if (this.portfolioCacheLoaded) { done(); return }
+    const token = this.token
+    const valid = function () { return self.pageVisible && self.sessionCheckId === checkId && self.token === token }
+    const finish = function () { if (valid()) { self.portfolioCacheLoaded = true; done() } }
+    try {
+      storage.get({ key: this.groupMemoryKey + '_portfolio_v1',
+        success: function (result) {
+          if (!valid()) return
+          const cached = parsePortfolioCache(readStoredValue(result))
+          if (cached) {
+            self.portfolio = cached.portfolio
+            self.portfolioStamp = cached.stock
+            self.applyGroup(self.groupId, false)
+          }
+          finish()
+        }, fail: finish })
+    } catch (error) { finish() }
+  },
+  checkPortfolio (forced) {
+    if (this.loading || !this.token || !this.loggedIn) return
+    const self = this
+    const token = this.token
+    const request = ++this.requestNumber
+    this.loading = true
+    const valid = function () { return self.pageVisible && self.requestNumber === request && self.token === token && self.loggedIn }
+    const fallback = function (stamp) {
+      if (!valid()) return
+      self.loading = false
+      self.syncWatchlist(stamp || '')
+    }
+    try {
+      fetch.fetch({ url: POSITIONS_LAST_URL, method: 'GET', responseType: 'json', header: { token: token, platform: '3' },
+        success: function (response) {
+          if (!valid()) return
+          try {
+            const result = parseResponse(response)
+            const value = result && result.stock
+            const stamp = (typeof value === 'string' || typeof value === 'number') && String(value) ? String(value) : ''
+            if (!forced && stamp && self.portfolio && stamp === self.portfolioStamp) {
+              self.loading = false
+              self.loadedOnce = true
+              self.applyGroup(self.groupId)
+            } else fallback(stamp)
+          } catch (error) {
+            if (error && error.authExpired) {
+              storage.delete({ key: 'session_token' })
+              self.clearSession()
+              self.emptyNote = '登录已过期，请重新登录'
+            } else fallback('')
+          }
+        }, fail: function () { fallback('') } })
+    } catch (error) { fallback('') }
+  },
+
+  previousGroup () { this.switchGroup(-1) },
+  nextGroup () { this.switchGroup(1) },
+  switchGroup (direction) {
+    if (!this.portfolio || !this.groups.length || !this.loggedIn || !this.pageVisible || (direction !== 1 && direction !== -1)) return
+    const index = this.groups.findIndex(g => String(g.id) === String(this.groupId))
+    const next = (index + direction + this.groups.length) % this.groups.length
+    if (next === index) return
+    // Invalidate in-flight responses from the previous group.
+    this.requestNumber++
+    this.loading = false
+    this.groupMemoryReadable = true
+    this.applyGroup(this.groups[next].id)
+  },
+  applyGroup (id, refresh) {
+    const parsed = parsePositions(this.portfolio, id)
+    const sameGroup = String(this.groupId) === String(parsed.groupId)
+    this.groupId = parsed.groupId
+    const lastPage = Math.max(0, Math.ceil(parsed.symbols.length / PAGE_CAPACITY) - 1)
+    this.stockPage = sameGroup ? Math.max(0, Math.min(this.stockPage, lastPage)) : 0
+    if (this.groupMemoryReadable) rememberGroup(this.groupMemoryKey, parsed.groupId)
+    this.groupName = parsed.groupName
+    this.groups = parsed.groups
+    this.symbols = parsed.symbols
+    this.showCachedQuotes()
+    this.summaryLabel = parsed.groupName + ' · ' + parsed.symbols.length + ' 只'
+    this.statusLabel = '已同步'
+    if (!parsed.symbols.length) {
+      this.emptyTitle = '这个分组还没有股票'
+      this.emptyNote = '可以在浏览器插件中添加股票'
+      return
+    }
+    if (refresh !== false) this.refreshQuotes()
+  },
+  syncWatchlist (stockStamp) {
+    if (this.loading || !this.token || !this.loggedIn) return
+    const self = this
+    const token = this.token
+    const request = ++this.requestNumber
+    this.loading = true
+    this.loadedOnce = true
+    this.statusLabel = '正在同步'
+    const valid = function () {
+      return self.pageVisible && self.requestNumber === request && self.token === token && self.loggedIn
+    }
+    try {
+      fetch.fetch({
+        url: POSITIONS_URL,
+        method: 'GET',
+        responseType: 'json',
+        header: { token: token, platform: '3' },
+        success: function (response) {
+          if (!valid()) return
+          try {
+            const result = parseResponse(response)
+            const portfolio = sanitizePortfolio(result)
+            parsePositions(portfolio, self.groupId)
+            self.portfolio = portfolio
+            self.portfolioStamp = stockStamp || ''
+            if (stockStamp) {
+              const record = JSON.stringify({ version: 1, stock: stockStamp, portfolio: portfolio })
+              // The same per-key writer serialises complete records too, so a
+              // delayed older storage write cannot overwrite a newer version.
+              rememberGroup(self.groupMemoryKey + '_portfolio_v1', record)
+            }
+            self.loading = false
+            self.applyGroup(self.groupId)
+          } catch (error) {
+            self.loadedOnce = false
+            self.loading = false
+            if (error && error.authExpired) {
+              storage.delete({ key: 'session_token' })
+              self.clearSession()
+              self.emptyNote = '登录已过期，请重新登录'
+            } else {
+              self.statusLabel = '同步失败'
+              self.emptyTitle = '暂时无法读取持仓'
+              self.emptyNote = '请检查网络后再试'
+            }
+          }
+        },
+        fail: function (error, code) {
+          if (!valid()) return
+          self.loadedOnce = false
+          self.loading = false
+          self.statusLabel = netError(code)
+          self.emptyTitle = '连接失败'
+          self.emptyNote = '请检查手表网络后重试'
+        }
+      })
+    } catch (error) {
+      if (!valid()) return
+      this.loadedOnce = false
+      this.loading = false
+      this.statusLabel = '连接失败'
+    }
+  },
+
+  showCachedQuotes () {
+    const cache = this.quoteCache
+    // Keep the selected group's shape visible while its network request runs.
+    // Cache keys include market so identically named codes cannot collide.
+    this.stocks = normalizeQuotes({}, this.symbols).map(function (placeholder) {
+      const item = cache[placeholder.id] || placeholder
+      return {
+        id: item.id, name: item.name, code: item.code, price: item.price,
+        changeText: item.changeText,
+        color: item.trend === 'up' ? '#E85C67' : item.trend === 'down' ? '#35B27A' : '#9AA6B5'
+      }
+    })
+    this.hasStocks = this.stocks.length > 0
+  },
+
+  refreshQuotes () {
+    if (this.loading || !this.token || !this.loggedIn) return
+    if (!this.symbols.length) {
+      this.syncWatchlist()
+      return
+    }
+    const self = this
+    const token = this.token
+    const request = ++this.requestNumber
+    const chunks = splitQuotes(this.symbols)
+    const rows = []
+    let failures = 0
+    this.loading = true
+    this.statusLabel = '正在更新'
+    const valid = function () {
+      return self.requestNumber === request && self.token === token && self.loggedIn
+    }
+    const next = function (index) {
+      if (!valid()) return
+      if (index >= chunks.length) {
+        self.showCachedQuotes()
+        self.loading = false
+        self.statusLabel = failures ? '部分行情不可用'
+          : rows.some(function (item) { return item.available }) ? '刚刚更新' : '暂无有效行情'
+        return
+      }
+      const chunk = chunks[index]
+      const fallback = function () {
+        if (!valid()) return
+        failures++
+        const missing = normalizeQuotes({}, chunk)
+        for (let i = 0; i < missing.length; i++) rows.push(missing[i])
+        next(index + 1)
+      }
+      try {
+        marketFetch.fetch({
+          url: buildQuoteUrl(chunk),
+          isCurrent: valid,
+          method: 'GET',
+          responseType: 'json',
+          success: function (response) {
+            if (!valid()) return
+            try {
+              if (Number(response.code) !== 200) throw new Error('HTTP行情错误')
+              const data = typeof response.data === 'string' ? JSON.parse(response.data) : response.data
+              const current = normalizeQuotes(data, chunk)
+              for (let i = 0; i < current.length; i++) {
+                const item = current[i]
+                rows.push(item)
+                const cached = self.quoteCache[item.id]
+                // Missing fields and suspended/provider failures must not erase
+                // the last usable quote. New values replace only valid fields.
+                if (item.available || item.change !== null) {
+                  self.quoteCache[item.id] = Object.assign({}, item, {
+                    price: item.available ? item.price : cached ? cached.price : '--',
+                    change: item.change !== null ? item.change : cached ? cached.change : null,
+                    changeText: item.change !== null ? item.changeText : cached ? cached.changeText : '--',
+                    trend: item.change !== null ? item.trend : cached ? cached.trend : 'flat'
+                  })
+                }
+              }
+              self.showCachedQuotes()
+              next(index + 1)
+            } catch (error) { fallback() }
+          },
+          fail: function () { fallback() }
+        })
+      } catch (error) { fallback() }
+    }
+    next(0)
+  }
+}
+</script>
+
+<style>
+/* Full-face coordinates are checked against an inset circle by roundCells. */
+.page { width: 480px; height: 480px; background-color: #0E1116; }
+.content-area { position: absolute; left: 0px; top: 0px; width: 480px; height: 480px; }
+.top-bar { position: absolute; left: 100px; top: 54px; width: 280px; height: 37px; }
+.settings-hit { position: absolute; left: 0px; top: 0px; width: 37px; height: 37px; align-items: center; justify-content: center; }
+.settings-text { color: #94A0B2; font-size: 14px; }
+.group-title { position: absolute; left: 49px; top: 6px; width: 182px; height: 28px; lines: 1; text-overflow: ellipsis; color: #F3F6FA; font-size: 19px; text-align: center; }
+.list-area { position: absolute; left: 0px; top: 0px; width: 480px; height: 480px; }
+.stock-card { position: absolute; flex-direction: column; align-items: center; justify-content: center; }
+.stock-name { flex-shrink: 0; height: 30px; lines: 1; text-overflow: ellipsis; color: #F3F6FA; text-align: center; }
+.stock-change { flex-shrink: 0; height: 33px; lines: 1; text-overflow: ellipsis; font-weight: bold; text-align: center; }
+.empty-area { position: absolute; left: 80px; top: 120px; width: 320px; height: 240px; align-items: center; justify-content: center; }
+.empty-title { width: 300px; lines: 2; text-align: center; color: #94A0B2; font-size: 20px; }
+.empty-action { width: 180px; height: 58px; align-items: center; justify-content: center; }
+.empty-action-text { color: #F3F6FA; font-size: 23px; }
+</style>

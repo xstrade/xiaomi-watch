@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+*.rpk
+.DS_Store
+**/sign/
+
+# Pinned upstream keyboard is populated at build time
+apps/stock-watch/src/components/InputMethod/

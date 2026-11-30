@@ -1,0 +1,253 @@
+<template>
+  <div class="page">
+    <div class="top-bar">
+      <div class="back-hit" onclick="goBack"><text class="back-label">返回</text></div>
+      <text class="page-name">设置</text>
+    </div>
+    <div class="intro">
+      <text class="intro-label">账户与网络</text>
+      <text class="intro-state">{{accountLabel}}</text>
+    </div>
+
+    <div class="settings-body" if="{{!confirmLogout}}">
+      <div class="setting-row" onclick="syncWatchlist">
+        <div class="row-copy">
+          <text class="row-title">同步自选</text>
+          <text class="row-description">读取账户中的股票持仓</text>
+        </div>
+        <text class="row-arrow">›</text>
+      </div>
+      <div class="setting-row" onclick="diagnoseNetwork">
+        <div class="row-copy">
+          <text class="row-title">{{diagnosing ? '检测中…' : '网络诊断'}}</text>
+          <text class="row-description">{{networkSummary}}</text>
+        </div>
+        <text class="row-arrow">›</text>
+      </div>
+      <div class="setting-row" if="{{!loggedIn}}" onclick="openAccount">
+        <div class="row-copy">
+          <text class="row-title">登录账户</text>
+          <text class="row-description">登录后查看股票自选</text>
+        </div>
+        <text class="row-arrow">›</text>
+      </div>
+      <div class="setting-row" if="{{loggedIn}}" onclick="showLogoutConfirm">
+        <div class="row-copy">
+          <text class="row-title exit-label">退出登录</text>
+          <text class="row-description">清除手表上的登录信息</text>
+        </div>
+        <text class="row-arrow">›</text>
+      </div>
+    </div>
+
+    <div class="confirm-body" if="{{confirmLogout}}">
+      <text class="confirm-heading">要退出当前账户吗？</text>
+      <text class="confirm-note">不会影响浏览器里的自选股票</text>
+      <div class="confirm-buttons">
+        <div class="cancel-button" onclick="cancelLogout"><text class="cancel-label">取消</text></div>
+        <div class="exit-button" onclick="logout"><text class="exit-button-label">退出</text></div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <text class="status-line">{{message}}</text>
+      <text class="version">自选行情 · v0.2.9</text>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import storage from '@system.storage'
+import fetch from '@system.fetch'
+import network from '@system.network'
+import { BACKEND_PROBE_URL, MARKET_PROBE_URL, networkTypeLabel, describeProbe } from '../../services/network'
+import { readStoredValue } from '../../services/session'
+export default {
+  private: {
+    token: '',
+    loggedIn: false,
+    busy: false,
+    confirmLogout: false,
+    accountLabel: '读取中',
+    message: '行情仅供参考',
+    networkSummary: '点击检测蓝牙 / Wi-Fi',
+    networkType: '未知',
+    diagnosing: false,
+    diagnoseVersion: 0
+  },
+  onInit () { this.readAccount() },
+  onShow () { this.readAccount() },
+  onHide () { this.diagnoseVersion++; this.diagnosing = false },
+  onDestroy () { this.diagnoseVersion++; this.diagnosing = false },
+  readAccount () {
+    const self = this
+    storage.get({
+      key: 'session_token',
+      success: function (result) {
+        self.token = readStoredValue(result)
+        self.loggedIn = !!self.token
+        self.accountLabel = self.loggedIn ? '账户已连接' : '尚未登录'
+        if (!self.loggedIn) self.confirmLogout = false
+      },
+      fail: function () { self.accountLabel = '无法读取登录状态' }
+    })
+  },
+  goBack () {
+    if (this.busy) return
+    if (this.confirmLogout) { this.cancelLogout(); return }
+    router.back()
+  },
+  openAccount () {
+    if (this.busy) return
+    if (this.loggedIn) {
+      this.message = '账户已连接'
+      return
+    }
+    router.push({ uri: '/pages/login' })
+  },
+  showLogoutConfirm () {
+    if (this.busy || !this.loggedIn) return
+    this.confirmLogout = true
+    this.message = ''
+  },
+  cancelLogout () {
+    this.confirmLogout = false
+    this.message = '行情仅供参考'
+  },
+  syncWatchlist () {
+    if (this.busy) return
+    if (!this.token || !this.loggedIn) {
+      router.push({ uri: '/pages/login' })
+      return
+    }
+    const self = this
+    this.busy = true
+    this.message = '返回首页后更新'
+    // Only the home page requests /apis/position/info. Avoid querying the
+    // private portfolio twice or racing home requests on slow BT networks.
+    storage.set({
+      key: 'stock_watch_sync_required',
+      value: '1',
+      success: function () {
+        self.busy = false
+        router.back()
+      },
+      fail: function () {
+        self.busy = false
+        self.message = '无法保存刷新请求，请稍后重试'
+      }
+    })
+  },
+  diagnoseNetwork () {
+    if (this.diagnosing || this.busy) return
+    const self = this
+    const version = ++this.diagnoseVersion
+    this.diagnosing = true
+    this.message = '正在检测后端和行情…'
+    this.networkSummary = '正在识别网络'
+    const begin = function (type) {
+      if (version !== self.diagnoseVersion) return
+      self.networkType = networkTypeLabel(type)
+      self.networkSummary = self.networkType + ' · 正在检测'
+      self.checkHttpsLinks(version)
+    }
+    try {
+      network.getType({
+        success: function (result) { begin(result && result.type) },
+        fail: function () { begin(null) }
+      })
+    } catch (error) { begin(null) }
+  },
+  checkHttpsLinks (version) {
+    const self = this
+    const probe = function (url, done) {
+      let completed = false
+      let timeoutId = null
+      const finish = function (result, errorCode) {
+        if (completed) return
+        completed = true
+        if (timeoutId !== null) clearTimeout(timeoutId)
+        if (version !== self.diagnoseVersion) return
+        done(describeProbe(result, errorCode))
+      }
+      // Vela Bluetooth proxy may neither resolve nor reject promptly.
+      // Fail closed after 8 seconds per URL; never leave the UI spinning.
+      timeoutId = setTimeout(function () { finish(null, 408) }, 8000)
+      try {
+        fetch.fetch({
+          url: url, method: 'GET', responseType: 'json',
+          success: function (result) { finish(result, null) },
+          fail: function (error, code) { finish(null, code) }
+        })
+      } catch (error) { finish(null, null) }
+    }
+    probe(BACKEND_PROBE_URL, function (server) {
+      probe(MARKET_PROBE_URL, function (market) {
+        if (version !== self.diagnoseVersion) return
+        const okServer = server === '可达'
+        const okMarket = market === '可达'
+        self.networkSummary = self.networkType + ' · 已检测'
+        self.message = '后端' + server + ' · 行情' + market
+        if (self.networkType === '蓝牙' && !okServer && !okMarket) {
+          self.networkSummary = '蓝牙网络无法访问 HTTPS'
+        } else if (okServer && okMarket) {
+          self.networkSummary = self.networkType + ' · 两条网络链路正常'
+        }
+        self.diagnosing = false
+      })
+    })
+  },
+
+  logout () {
+    if (this.busy || !this.loggedIn || !this.confirmLogout) return
+    const self = this
+    this.busy = true
+    storage.delete({
+      key: 'session_token',
+      success: function () {
+        storage.delete({ key: 'stock_watch_sync_required' })
+        self.token = ''
+        self.loggedIn = false
+        self.busy = false
+        self.confirmLogout = false
+        self.accountLabel = '尚未登录'
+        router.back()
+      },
+      fail: function () {
+        self.busy = false
+        self.message = '退出失败，请再试一次'
+      }
+    })
+  }
+}
+</script>
+
+<style>
+.page { width: 480px; height: 480px; background-color: #0E1116; flex-direction: column; align-items: center; }
+.top-bar { width: 291px; height: 107px; flex-direction: row; justify-content: space-between; align-items: flex-end; padding-bottom: 7px; }
+.back-hit { width: 83px; height: 42px; background-color: #1C2430; border-radius: 21px; align-items: center; justify-content: center; }
+.back-label { font-size: 18px; color: #C2CDDA; }
+.page-name { font-size: 30px; color: #F3F6FA; font-weight: bold; margin-bottom: 3px; }
+.intro { width: 324px; height: 61px; flex-direction: column; align-items: center; }
+.intro-label { color: #F0F4F8; font-size: 24px; font-weight: bold; }
+.intro-state { color: #8193A5; font-size: 16px; margin-top: 5px; }
+.settings-body { width: 366px; height: 213px; align-items: center; flex-direction: column; }
+.setting-row { width: 352px; height: 65px; background-color: #151B24; border-radius: 17px; padding-left: 16px; padding-right: 16px; margin-top: 5px; flex-direction: row; justify-content: space-between; align-items: center; }
+.row-copy { width: 265px; flex-direction: column; }
+.row-title { color: #F2F6FA; font-size: 21px; font-weight: bold; }
+.row-description { color: #8A99AA; font-size: 15px; margin-top: 3px; }
+.exit-label { color: #E58A90; }
+.row-arrow { color: #718396; font-size: 28px; }
+.confirm-body { width: 346px; height: 213px; align-items: center; justify-content: center; flex-direction: column; }
+.confirm-heading { color: #F3F6FA; font-size: 24px; font-weight: bold; }
+.confirm-note { color: #8A99AA; font-size: 16px; margin-top: 10px; }
+.confirm-buttons { width: 306px; height: 65px; margin-top: 20px; flex-direction: row; justify-content: space-between; }
+.cancel-button { width: 146px; height: 58px; background-color: #1C2430; border-radius: 25px; align-items: center; justify-content: center; }
+.exit-button { width: 146px; height: 58px; background-color: #8C3F48; border-radius: 25px; align-items: center; justify-content: center; }
+.cancel-label { color: #F3F6FA; font-size: 21px; }
+.exit-button-label { color: #FFFFFF; font-size: 21px; font-weight: bold; }
+.footer { width: 320px; height: 80px; align-items: center; justify-content: center; flex-direction: column; }
+.status-line { width: 310px; color: #8291A3; font-size: 15px; lines: 1; text-overflow: ellipsis; text-align: center; }
+.version { color: #536475; font-size: 14px; margin-top: 9px; }
+</style>

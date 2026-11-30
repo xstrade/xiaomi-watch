@@ -1,0 +1,241 @@
+<import name="input-method" src="../../components/InputMethod/InputMethod.ux"></import>
+<template>
+  <div class="page">
+    <div class="pending" if="{{!ready}}">
+      <text class="muted">正在检查登录状态…</text>
+    </div>
+    <div class="overview" if="{{ready && !editing}}">
+      <div class="heading">
+        <text class="step">{{stepText}}</text>
+        <text class="title">{{titleText}}</text>
+      </div>
+      <div class="value-card" onclick="edit">
+        <text class="value">{{displayValue}}</text>
+        <text class="hint">轻触修改</text>
+      </div>
+      <text class="message">{{message}}</text>
+      <div class="primary" onclick="next">
+        <text class="primary-label">{{busy ? '正在登录…' : nextText}}</text>
+      </div>
+      <div class="back" onclick="previous">
+        <text class="back-label">{{step === 'account' ? '返回自选' : '上一步'}}</text>
+      </div>
+    </div>
+    <div class="editor" if="{{ready && editing}}">
+      <div class="editor-title">
+        <text class="step">{{stepText}}</text>
+        <text class="title">{{titleText}}</text>
+      </div>
+      <div class="editor-bar">
+        <div class="text-box">
+          <text class="typed">{{displayValue}}</text>
+        </div>
+        <div class="done" onclick="finishEditing"><text class="done-label">完成</text></div>
+      </div>
+      <div class="keyboard">
+        <input-method
+          hide="{{false}}"
+          screentype="circle"
+          keyboardtype="QWERTY"
+          vibratemode=""
+          @complete="onComplete"
+          @delete="onDelete"
+        ></input-method>
+      </div>
+    </div>
+  </div>
+</template>
+<script>
+import router from '@system.router'
+import storage from '@system.storage'
+import fetch from '@system.fetch'
+import { readStoredValue } from '../../services/session'
+import { LOGIN_URL, parseResponse } from '../../services/account'
+export default {
+  private: {
+    ready: false,
+    exiting: false,
+    sessionReadRevision: 0,
+    step: 'account',
+    username: '',
+    password: '',
+    displayValue: '请输入账号',
+    stepText: '第一步 · 账号',
+    titleText: '确认账号',
+    nextText: '下一步',
+    busy: false,
+    editing: false,
+    message: ''
+  },
+  onInit () { this.ready = false },
+  onShow () { this.checkSession() },
+  onHide () { this.sessionReadRevision++ },
+  onDestroy () { this.sessionReadRevision++ },
+
+  // Don't navigate twice when onShow overlaps a storage read or login.
+  goHome () {
+    if (this.exiting) return
+    this.exiting = true
+    this.sessionReadRevision++
+    this.password = ''
+    this.editing = false
+    this.busy = false
+    router.replace({ uri: '/pages/index' })
+  },
+  checkSession () {
+    if (this.exiting || this.busy) return
+    const self = this
+    const revision = ++this.sessionReadRevision
+    storage.get({
+      key: 'session_token',
+      success: function (value) {
+        if (self.exiting || self.busy || revision !== self.sessionReadRevision) return
+        if (readStoredValue(value)) {
+          self.goHome()
+          return
+        }
+        self.ready = true
+      },
+      fail: function () {
+        if (self.exiting || revision !== self.sessionReadRevision) return
+        self.ready = true
+      }
+    })
+  },
+  updatePreview () {
+    const account = this.step === 'account'
+    this.stepText = account ? '第一步 · 账号' : '第二步 · 密码'
+    this.titleText = account ? '确认账号' : '输入密码'
+    this.nextText = account ? '下一步' : '登录'
+    const value = account ? this.username : this.password
+    this.displayValue = account
+      ? (value || '请输入账号')
+      : (value ? new Array(value.length + 1).join('●') : '请输入密码')
+  },
+  edit () {
+    if (this.busy || !this.ready) return
+    this.editing = true
+    this.message = ''
+  },
+  finishEditing () {
+    this.editing = false
+    this.updatePreview()
+  },
+  onComplete (event) {
+    if (!this.editing || this.busy) return
+    const value = event && event.detail && event.detail.content
+    if (!value || typeof value !== 'string') return
+    const current = this.step === 'account' ? this.username : this.password
+    if (current.length + value.length > 64) return
+    if (this.step === 'account') this.username = current + value
+    else this.password = current + value
+    this.updatePreview()
+  },
+  onDelete () {
+    if (!this.editing || this.busy) return
+    if (this.step === 'account') this.username = this.username.slice(0, -1)
+    else this.password = this.password.slice(0, -1)
+    this.updatePreview()
+  },
+  previous () {
+    if (this.busy) return
+    if (this.editing) { this.finishEditing(); return }
+    if (this.step === 'password') { this.step = 'account'; this.message = ''; this.updatePreview(); return }
+    router.back()
+  },
+  next () {
+    if (this.busy || !this.ready || this.editing) return
+    if (this.step === 'account') {
+      if (!this.username.trim() || this.username.trim().length > 50) { this.message = '账号应为1至50个字符'; return }
+      this.step = 'password'; this.message = ''; this.updatePreview(); return
+    }
+    if (!this.password) { this.message = '请先输入密码'; this.edit(); return }
+    if (this.password.length < 6) { this.message = '密码至少6位'; return }
+    this.login()
+  },
+  login () {
+    if (this.busy) return
+    const username = this.username.trim()
+    const password = this.password
+    if (!username || !password) { this.message = '请检查账号和密码'; return }
+    this.busy = true; this.message = ''
+    const self = this
+    try {
+      fetch.fetch({
+        url: LOGIN_URL,
+        method: 'POST',
+        responseType: 'json',
+        header: {'Content-Type':'application/json'},
+        data: JSON.stringify({account:username,password:password}),
+        success: function (res) {
+          try {
+            const user = parseResponse(res)
+            if (!user.token) throw new Error('Missing login token')
+            const token = String(user.token)
+            storage.set({
+              key: 'session_token', value: token,
+              success: function () {
+                // A successful write callback alone doesn't prove that Vela
+                // will return the Token on the next page. Read it back first.
+                storage.get({
+                  key: 'session_token',
+                  success: function (stored) {
+                    if (readStoredValue(stored) !== token) {
+                      self.busy = false
+                      self.message = '登录已成功，但本地会话读取失败'
+                      return
+                    }
+                    self.goHome()
+                  },
+                  fail: function () {
+                    self.busy = false
+                    self.message = '登录已成功，但无法校验本地会话'
+                  }
+                })
+              },
+              fail: function () {
+                self.busy = false
+                self.message = '无法保存登录状态'
+              }
+            })
+          } catch (error) {
+            self.busy = false
+            self.message = error && error.authExpired ? '账号或密码无效' : '登录未成功，请核对账号或网络'
+          }
+        },
+        fail: function (error, code) {
+          self.busy = false
+          const safe = Number(code)
+          self.message = Number.isInteger(safe) && safe >= 0
+            ? '连接失败（' + safe + '）' : '无法连接服务器，请检查网络'
+        }
+      })
+    } catch (error) { this.busy = false; this.message = '暂时无法登录' }
+  }
+}
+</script>
+<style>
+.page { width: 480px; height: 480px; background-color: #0E1116; flex-direction: column; align-items: center; }
+.pending { height: 480px; width: 300px; justify-content: center; align-items: center; }
+.muted { font-size: 20px; color: #94A0B2; }
+.overview { width: 372px; height: 480px; flex-direction: column; align-items: center; }
+.heading { width: 290px; height: 155px; flex-direction: column; align-items: center; justify-content: flex-end; }
+.step { font-size: 17px; color: #8997A8; }
+.title { font-size: 31px; font-weight: bold; color: #F3F6FA; margin-top: 8px; }
+.value-card { width: 338px; height: 78px; border-radius: 27px; background-color: #1C2430; flex-direction: column; align-items: center; justify-content: center; margin-top: 15px; }
+.value { width: 300px; font-size: 25px; color: #F3F6FA; lines: 1; text-overflow: ellipsis; text-align: center; }
+.hint { font-size: 16px; color: #8392A4; margin-top: 5px; }
+.message { width: 319px; height: 48px; color: #E98B91; font-size: 16px; text-align: center; margin-top: 4px; lines: 1; }
+.primary { width: 258px; height: 66px; border-radius: 31px; background-color: #5D8FEF; align-items: center; justify-content: center; }
+.primary-label { font-size: 24px; font-weight: bold; color: #FFFFFF; }
+.back { width: 218px; height: 54px; border-radius: 26px; background-color: #202B38; align-items: center; justify-content: center; margin-top: 12px; }
+.back-label { font-size: 20px; color: #CDD7E4; }
+.editor { width: 480px; height: 480px; flex-direction: column; align-items: center; }
+.editor-title { width: 260px; height: 77px; flex-direction: column; align-items: center; justify-content: flex-end; }
+.editor-bar { width: 356px; height: 77px; flex-direction: row; align-items: center; justify-content: center; }
+.text-box { width: 244px; height: 54px; background-color: #1C2430; border-radius: 23px; align-items: center; justify-content: center; }
+.typed { width: 208px; font-size: 22px; color: #F3F6FA; text-align: center; lines: 1; text-overflow: ellipsis; }
+.done { width: 88px; height: 54px; border-radius: 22px; background-color: #5D8FEF; align-items: center; justify-content: center; margin-left: 8px; }
+.done-label { font-size: 20px; font-weight: bold; color: #FFFFFF; }
+.keyboard { width: 480px; height: 326px; flex-direction: column; align-items: center; }
+</style>

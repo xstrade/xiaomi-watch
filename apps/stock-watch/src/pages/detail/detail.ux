@@ -1,0 +1,343 @@
+<template>
+  <div class="page" ontouchstart="onTouchStart" ontouchmove="onTouchMove" ontouchend="onTouchEnd">
+    <text class="stock-name">{{name || code}}</text>
+    <div class="summary" if="{{ready}}">
+      <text class="close-price">{{latest}}</text>
+      <text class="period-change" onclick="selectChart" style="color: {{lineColor}};">{{periodChange}}<span class="period-label">  {{mode === 'intraday' ? '分时' : '近半年'}}</span></text>
+    </div>
+    <div class="chart-area" if="{{ready && pointCount > 1}}">
+      <chart class="price-chart" for="{{chartViews}}" tid="key" type="line" options="{{$item.options}}" datasets="{{$item.datasets}}" style="left: {{$item.offset}}px; width: {{$item.width}}px;" />
+    </div>
+    <text class="single-point" if="{{ready && pointCount === 1}}">等待更多行情记录</text>
+    <div class="chart-dates" if="{{firstDate && lastDate && (ready || mode === 'intraday')}}">
+      <text class="date-start">{{firstDate}}</text>
+      <text class="date-end">{{lastDate}}</text>
+    </div>
+    <text class="caption" if="{{ready}}">{{mode === 'intraday' ? '分时' : '日收盘'}} · {{closeDate}}</text>
+    <div class="state-area" if="{{!ready}}">
+      <text class="state-title">{{statusTitle}}</text>
+      <text class="state-note">{{statusNote}}</text>
+      <div class="retry-hit" if="{{!loading}}" onclick="retry"><text class="retry-label">重试</text></div>
+    </div>
+    <div class="back-hit" onclick="goBack"><text class="back-label">返回</text></div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import fetch from '@system.fetch'
+import { createMarketFetch } from '../../services/chart-fetch'
+import storage from '@system.storage'
+import { readStoredValue } from '../../services/session'
+import { historyWindow, buildHistoryUrl, parseHistory, historyChart, sessionChart } from '../../services/history'
+import { buildIntradayUrl, parseIntraday } from '../../services/intraday'
+
+const marketFetch = createMarketFetch(fetch)
+const MODE_KEY = 'stock_watch_chart_type_v1'
+let writing = false
+let pendingMode = ''
+let lastSelectedMode = ''
+const chartCache = []
+const CHART_CACHE_LIMIT = 12
+const CHART_CACHE_BYTE_LIMIT = 48 * 1024
+let chartCacheBytes = 0
+function chartCacheEntryBytes (entry) { return entry.signature.length * 4 + entry.key.length * 2 }
+function cacheChart (key, chart, knownSignature) {
+  const signature = knownSignature || JSON.stringify(chart)
+  for (let i = chartCache.length - 1; i >= 0; i--) {
+    if (chartCache[i].key !== key) continue
+    chartCacheBytes -= chartCacheEntryBytes(chartCache[i])
+    chartCache.splice(i, 1)
+  }
+  const entry = { key: key, chart: chart, signature: signature }
+  chartCache.push(entry)
+  chartCacheBytes += chartCacheEntryBytes(entry)
+  while (chartCache.length > 1 && (chartCache.length > CHART_CACHE_LIMIT || chartCacheBytes > CHART_CACHE_BYTE_LIMIT)) {
+    chartCacheBytes -= chartCacheEntryBytes(chartCache[0])
+    chartCache.shift()
+  }
+  return signature
+}
+function findCachedChart (key) {
+  for (let i = 0; i < chartCache.length; i++) {
+    if (chartCache[i].key !== key) continue
+    const entry = chartCache.splice(i, 1)[0]
+    chartCache.push(entry)
+    return entry
+  }
+  return null
+}
+function marketDay (market) {
+  const window = historyWindow(market)
+  return new Date(Date.parse(window.end + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10)
+}
+function chartCacheKey (market, code, mode, window) {
+  const range = mode === 'intraday' ? marketDay(market) : window.start + ':' + window.end
+  return String(market) + ':' + String(code) + ':' + mode + ':' + range
+}
+function rememberMode (mode) {
+  lastSelectedMode = mode
+  pendingMode = mode
+  function drain () {
+    if (writing || !pendingMode) return
+    const value = pendingMode
+    pendingMode = ''
+    writing = true
+    function done () { writing = false; drain() }
+    try { storage.set({ key: MODE_KEY, value: value, success: done, fail: done }) } catch (error) { done() }
+  }
+  drain()
+}
+function touchPoint (event, ended) {
+  const value = event && (event.detail || event)
+  const points = value && (ended ? value.changedTouches : value.touches)
+  if (!points || points.length !== 1) return null
+  const point = points[0]
+  if (!isFinite(Number(point.clientX)) || !isFinite(Number(point.clientY))) return null
+  return { x: Number(point.clientX), y: Number(point.clientY), id: point.identifier || 0 }
+}
+
+export default {
+  public: { market: '', code: '', name: '' },
+  private: {
+    ready: false, loading: false, active: false, requestNumber: 0, requestCancel: null,
+    mode: 'intraday', modeRestored: false, restoreNumber: 0, refreshTimer: null,
+    gesture: null, suppressClickUntil: 0, chartViews: [],
+    chartSignature: '', chartContentSignature: '', normalizedSignature: '', chartValue: null,
+    latest: '--', periodChange: '', lineColor: '#94A0B2',
+    chartOptions: {}, chartDatasets: [], firstDate: '', lastDate: '', closeDate: '', pointCount: 0,
+    statusTitle: '读取走势', statusNote: '分时行情'
+  },
+  onShow () {
+    if (this.active) return
+    this.active = true
+    if (this.modeRestored) { this.showMode(); return }
+    const self = this
+    const restore = ++this.restoreNumber
+    function restored (value) {
+      if (!self.active || restore !== self.restoreNumber || self.modeRestored) return
+      self.mode = lastSelectedMode || (readStoredValue(value) === 'history' ? 'history' : 'intraday')
+      self.modeRestored = true
+      self.showMode()
+    }
+    try { storage.get({ key: MODE_KEY, success: restored, fail: function () { restored('') } }) } catch (error) { restored('') }
+  },
+  stop () {
+    this.active = false
+    this.requestNumber++
+    this.cancelRequest()
+    this.restoreNumber++
+    this.loading = false
+    this.gesture = null
+    this.clearRefresh()
+  },
+  onHide () { this.stop() },
+  onDestroy () { this.stop() },
+  clearRefresh () {
+    if (this.refreshTimer !== null) clearTimeout(this.refreshTimer)
+    this.refreshTimer = null
+  },
+  cancelRequest () {
+    const cancel = this.requestCancel
+    this.requestCancel = null
+    if (typeof cancel === 'function') { try { cancel() } catch (error) {} }
+  },
+  scheduleRefresh () {
+    this.clearRefresh()
+    if (!this.active || this.mode !== 'intraday') return
+    const self = this
+    this.refreshTimer = setTimeout(function () { self.refreshTimer = null; self.loadHistory() }, 60000)
+  },
+  goBack () { if (Date.now() >= this.suppressClickUntil) router.back() },
+  retry () { if (Date.now() >= this.suppressClickUntil) this.loadHistory() },
+  selectChart () { if (Date.now() >= this.suppressClickUntil) this.switchChart() },
+  switchChart () {
+    if (!this.active) return
+    this.mode = this.mode === 'intraday' ? 'history' : 'intraday'
+    this.modeRestored = true
+    this.restoreNumber++
+    rememberMode(this.mode)
+    this.showMode()
+  },
+  onTouchStart (event) {
+    const p = touchPoint(event, false)
+    this.gesture = p ? { x: p.x, y: p.y, id: p.id, vertical: false, started: Date.now() } : null
+  },
+  onTouchMove (event) {
+    const p = touchPoint(event, false)
+    const g = this.gesture
+    if (!p || !g || p.id !== g.id) { this.gesture = null; return }
+    if (Math.abs(p.y - g.y) >= 24 && Math.abs(p.y - g.y) > Math.abs(p.x - g.x) * 1.4) g.vertical = true
+  },
+  onTouchEnd (event) {
+    const p = touchPoint(event, true)
+    const g = this.gesture
+    this.gesture = null
+    if (!p || !g || p.id !== g.id || Date.now() - g.started > 1500) return
+    const dx = Math.abs(p.x - g.x)
+    const dy = Math.abs(p.y - g.y)
+    if (Math.max(dx, dy) >= 48) this.suppressClickUntil = Date.now() + 400
+    if (!g.vertical && dx >= 48 && dx >= dy * 1.4) this.switchChart()
+  },
+  showMode () {
+    this.clearRefresh()
+    this.requestNumber++
+    this.cancelRequest()
+    this.loading = false
+    let window = null
+    let cacheKey = ''
+    try {
+      if (this.mode === 'history') window = historyWindow(this.market)
+      cacheKey = chartCacheKey(this.market, this.code, this.mode, window)
+    } catch (error) {}
+    const cached = cacheKey ? findCachedChart(cacheKey) : null
+    const chart = cached && cached.chart
+    if (chart) this.applyChart(chart, cached.signature)
+    else {
+      this.ready = false
+      this.pointCount = 0
+      this.chartViews = []
+      this.firstDate = ''
+      this.lastDate = ''
+    }
+    if (this.mode === 'intraday') {
+      try {
+        const labels = parseIntraday({ data: null }, this.market).labels
+        this.firstDate = labels[0]
+        this.lastDate = labels[1]
+      } catch (error) {}
+    }
+    this.loadHistory()
+  },
+  applyChart (chart, knownSignature, normalizedSignature) {
+    const contentSignature = knownSignature || JSON.stringify(chart)
+    const signature = this.mode + '|' + contentSignature
+    if (this.chartSignature === signature && this.ready && this.chartViews.length) {
+      this.chartContentSignature = contentSignature
+      if (normalizedSignature) this.normalizedSignature = normalizedSignature
+      this.chartValue = chart
+      return
+    }
+    this.chartSignature = signature
+    this.chartContentSignature = contentSignature
+    this.normalizedSignature = normalizedSignature || ''
+    this.chartValue = chart
+    this.chartOptions = chart.options
+    this.chartDatasets = chart.datasets
+    this.latest = chart.latest
+    this.periodChange = chart.change
+    this.lineColor = chart.color
+    this.firstDate = chart.firstDate
+    this.lastDate = chart.lastDate
+    this.closeDate = chart.closeDate
+    this.pointCount = chart.count
+    this.chartViews = [{ key: this.mode + '-' + chart.options.xAxis.max + '-' + chart.offset, options: chart.options, datasets: chart.datasets, offset: chart.offset, width: chart.width }]
+    this.ready = true
+  },
+  loadHistory () {
+    if (this.loading || !this.active || !this.modeRestored) return
+    const self = this
+    const mode = this.mode
+    const request = ++this.requestNumber
+    let window
+    let url
+    try {
+      if (mode === 'intraday') url = buildIntradayUrl(this.market, this.code)
+      else { window = historyWindow(this.market); url = buildHistoryUrl(this.market, this.code, window) }
+    } catch (error) {
+      this.statusTitle = '无法查看走势'
+      this.statusNote = '暂不支持此行情，请切换图表'
+      return
+    }
+    this.loading = true
+    this.cancelRequest()
+    this.statusTitle = '读取走势'
+    this.statusNote = mode === 'intraday' ? '分时行情' : '近半年 · 每日收盘价'
+    function current () { return self.active && request === self.requestNumber && mode === self.mode }
+    function releaseCancel () { if (request === self.requestNumber) self.requestCancel = null }
+    function failed (stage) {
+      if (!current()) return
+      self.loading = false
+      self.statusTitle = stage === 'data' ? '行情数据异常' : '行情源暂不可用'
+      self.statusNote = '请稍后重试'
+      self.scheduleRefresh()
+    }
+    let completed = false
+    try {
+      const cancel = marketFetch.fetch({
+        url: url, isCurrent: current, method: 'GET', responseType: 'json',
+        success: function (response) {
+          completed = true
+          if (!current()) return
+          releaseCancel()
+          try {
+            if (!response || Number(response.code) !== 200) throw new Error('HTTP error')
+            const intraday = mode === 'intraday' ? parseIntraday(response.data, self.market) : null
+            const points = intraday ? intraday.points : parseHistory(response.data, window)
+            self.loading = false
+            if (!points.length) {
+              self.statusTitle = mode === 'intraday' ? '暂无分时行情' : '暂无历史行情'
+              self.statusNote = mode === 'intraday' ? '等待交易数据' : '近半年没有可用收盘价'
+              self.scheduleRefresh()
+              return
+            }
+            const cacheKey = chartCacheKey(self.market, self.code, mode, window)
+            const normalizedSignature = JSON.stringify({
+              mode: mode,
+              points: points,
+              previousClose: intraday ? intraday.previousClose : null,
+              date: intraday ? intraday.date : '',
+              labels: intraday ? intraday.labels : null,
+              session: intraday ? intraday.session : null
+            })
+            if (self.normalizedSignature === normalizedSignature && self.ready && self.chartViews.length) {
+              cacheChart(cacheKey, self.chartValue, self.chartContentSignature)
+              self.scheduleRefresh()
+              return
+            }
+            const chart = intraday ? sessionChart(points, intraday.session.totalMinutes) : historyChart(points)
+            if (intraday) {
+              const previous = intraday.previousClose
+              const change = previous > 0 ? (points[points.length - 1].close / previous - 1) * 100 : null
+              chart.change = change === null ? '--' : (change > 0 ? '+' : '') + change.toFixed(2) + '%'
+              chart.color = change > 0 ? '#E85C67' : change < 0 ? '#35B27A' : '#94A0B2'
+              chart.datasets[0].strokeColor = chart.color
+              chart.firstDate = intraday.labels[0]
+              chart.lastDate = intraday.labels[1]
+              chart.closeDate = intraday.date + ' ' + points[points.length - 1].time
+            }
+            const signature = cacheChart(cacheKey, chart)
+            self.applyChart(chart, signature, normalizedSignature)
+            self.scheduleRefresh()
+          } catch (error) { failed('data') }
+        },
+        fail: function (error, code) { completed = true; if (!current()) return; releaseCancel(); failed(error, code) }
+      })
+      if (!completed && typeof cancel === 'function') this.requestCancel = cancel
+    } catch (error) { completed = true; releaseCancel(); failed() }
+  }
+}
+</script>
+
+<style>
+.page { width: 480px; height: 480px; background-color: #0E1116; flex-direction: column; align-items: center; }
+.stock-name { position: absolute; top: 49px; left: 100px; width: 280px; height: 34px; font-size: 25px; text-align: center; color: #F3F6FA; text-overflow: ellipsis; lines: 1; }
+.summary { position: absolute; top: 91px; left: 65px; width: 350px; height: 102px; flex-direction: column; align-items: center; }
+.close-price { height: 62px; width: 350px; font-size: 49px; font-weight: bold; text-align: center; color: #F3F6FA; }
+.period-change { height: 34px; width: 350px; font-size: 23px; text-align: center; }
+.period-label { color: #94A0B2; font-size: 18px; }
+.chart-area { position: absolute; top: 208px; left: 65px; width: 350px; height: 135px; }
+.price-chart { position: absolute; top: 0px; height: 135px; }
+.single-point { position: absolute; top: 245px; left: 80px; width: 320px; height: 40px; color: #94A0B2; font-size: 20px; text-align: center; }
+.chart-dates { position: absolute; top: 348px; left: 77px; width: 326px; height: 28px; justify-content: space-between; }
+.date-start { width: 80px; height: 28px; color: #94A0B2; font-size: 18px; }
+.date-end { width: 80px; height: 28px; color: #94A0B2; font-size: 18px; text-align: right; }
+.caption { position: absolute; top: 381px; left: 100px; width: 280px; height: 26px; font-size: 17px; color: #94A0B2; text-align: center; }
+.back-hit { position: absolute; top: 416px; left: 180px; width: 120px; height: 42px; justify-content: center; align-items: center; }
+.back-label { color: #F3F6FA; font-size: 21px; }
+.state-area { position: absolute; top: 184px; left: 65px; width: 350px; height: 160px; flex-direction: column; align-items: center; }
+.state-title { width: 350px; height: 42px; color: #F3F6FA; font-size: 26px; text-align: center; }
+.state-note { width: 350px; height: 40px; color: #94A0B2; font-size: 19px; text-align: center; }
+.retry-hit { margin-top: 15px; width: 120px; height: 44px; background-color: #151B24; border-radius: 22px; justify-content: center; align-items: center; }
+.retry-label { font-size: 21px; color: #F3F6FA; }
+</style>

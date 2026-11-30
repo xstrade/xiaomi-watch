@@ -1,0 +1,23 @@
+const {test}=require('node:test')
+const assert=require('node:assert/strict')
+const fs=require('node:fs')
+const index=fs.readFileSync('src/pages/index/index.ux','utf8')
+const settings=fs.readFileSync('src/pages/settings/settings.ux','utf8')
+const login=fs.readFileSync('src/pages/login/login.ux','utf8')
+test('no call to obsolete /api/login, /find or cloud backup restore',()=>{
+  const combined=index+settings+login+fs.readFileSync('src/services/account.js','utf8')
+  assert.doesNotMatch(combined,/topnamei\.top|RESTORE_URL|\/apis\/user\/data\/restore/)
+  assert.match(combined,/\/apis\/account\/login/)
+  assert.match(combined,/\/apis\/position\/info\?type=1/)
+})
+test('only read-only GET is used to refresh private positions',()=>{
+  assert.match(index,/method: 'GET'/)
+  assert.match(index,/header: \{ token: token, platform: '3' \}/)
+  assert.doesNotMatch(index,/method: '(POST|DELETE|PUT)'/)
+  assert.doesNotMatch(settings,/method: '(POST|DELETE|PUT)'/)
+})
+test('logout clears the session before returning to the home page',()=>{
+  assert.match(settings,/storage\.delete\(\{\s*key: 'session_token'/)
+  assert.match(index,/clearSession\(\)/)
+  assert.match(index,/requestNumber\+\+/)
+})
