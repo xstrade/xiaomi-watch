@@ -2,9 +2,14 @@
 
 **自选行情**是为 Xiaomi Watch S5 开发的 Vela 快应用。在表盘上可以查看自选股涨跌幅，左右滑动切换分组，点开个股查看分时图和近半年走势。[应用功能与版本说明](apps/stock-watch/README.md)
 
-**[前往 Releases 下载手表安装包](https://github.com/xstrade/xiaomi-watch/releases)**
+## 如何安装到手表
 
-在所选版本的 Assets 中下载 `.rpk` 文件，再用 AstroBox 连接手表并安装。
+先在手机或带蓝牙的电脑上安装 **AstroBox**，再用它把「自选行情」传到 Xiaomi Watch S5。整个流程的配图见 [AstroBox 官方使用教程](https://abox.run/docs/usage)。
+
+1. **安装 AstroBox。** 打开[官方安装指南](https://abox.run/docs/usage/install)，按手机或电脑的系统选择安装包。iPhone 或 iPad 可从 App Store 安装。首次打开时完成引导，并按提示允许蓝牙或附近设备权限。
+2. **连接自己的手表。** 在 AstroBox 打开设备列表，选择「导入设备」，登录绑定这块手表的小米账号。在手表的「设置 → 我的设备」中选择「连接新手机」并确认，然后回到 AstroBox 选择自己的 S5，在手表和手机或电脑上确认配对。使用 iPhone 连接 S5 时，安装快应用前还需按 AstroBox 的说明配置「安卓伪装」，详见[官方设备连接说明](https://abox.run/docs/usage/connection)。
+3. **下载「自选行情」。** 在装有 AstroBox 的手机或电脑上打开[本项目的 Releases 页面](https://github.com/xstrade/xiaomi-watch/releases)，展开所选版本的 **Assets**，下载后缀为 `.rpk` 的文件。
+4. **把 RPK 安装到手表。** 保持手表已连接，打开 AstroBox 的「队列」，点右上角 **＋**，选择快应用和刚下载的 `.rpk`。电脑端也可以把文件直接拖进 AstroBox 窗口。如果任务停在队列里，点队列上方的开始按钮。安装完成后，在手表的应用列表打开「自选行情」。[官方本地资源安装图解](https://abox.run/docs/usage/resource)
 
 ## 支持的机型
 
