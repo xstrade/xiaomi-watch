@@ -2,9 +2,9 @@
 
 **自选行情**是为 Xiaomi Watch S5 开发的 Vela 快应用。在表盘上可以查看自选股涨跌幅，左右滑动切换分组，点开个股查看分时图和近半年走势。[应用功能与版本说明](apps/stock-watch/README.md)
 
-**[下载 v0.2.9 手表安装包（RPK）](https://github.com/xstrade/xiaomi-watch/releases/download/stock-watch-v0.2.9/com.xstrade.s4stocks.release.0.2.9.rpk)** · [查看最新版本](https://github.com/xstrade/xiaomi-watch/releases/latest)
+**[前往 Releases 下载手表安装包](https://github.com/xstrade/xiaomi-watch/releases)**
 
-下载 `.rpk` 后，用 AstroBox 连接手表并安装该文件。
+在所选版本的 Assets 中下载 `.rpk` 文件，再用 AstroBox 连接手表并安装。
 
 ## 支持的机型
 
@@ -41,7 +41,7 @@ npm run build
 1. 按小米的安装指南下载并安装适合电脑的 AIoT-IDE。官方列出的最低系统版本为 macOS 14、Windows 10 或 Ubuntu 20.04 LTS。[小米安装指南](https://iot.mi.com/vela/quickapp/zh/guide/start/use-ide.html)
 2. 完成上面的项目构建，用 IDE 打开 `apps/stock-watch/`。在开发向导点击「检查模拟器环境，创建模拟器实例」，选择「自动安装」。
 3. 打开「模拟器」的设备管理页，创建手表实例，选择 `vela-miwear-watch-5.0` 镜像。等待镜像下载完成并启动实例。
-4. 想体验发布版，在运行中的实例点「安装 Rpk」，选择本页下载的 RPK。想调试自己的改动，在 IDE 顶部选中该实例，点「调试」，即可打开应用并查看日志。[小米模拟器设备管理说明](https://iot.mi.com/vela/quickapp/zh/tools/emulator/create-emulator.html)
+4. 想体验发布版，在运行中的实例点「安装 Rpk」，选择从 Releases 下载的 RPK。想调试自己的改动，在 IDE 顶部选中该实例，点「调试」，即可打开应用并查看日志。[小米模拟器设备管理说明](https://iot.mi.com/vela/quickapp/zh/tools/emulator/create-emulator.html)
 
 **命令行（AIoT Toolkit）**
 
